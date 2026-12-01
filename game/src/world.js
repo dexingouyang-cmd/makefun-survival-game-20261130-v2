@@ -1,458 +1,527 @@
-// Emberfall Vale — the world: terrain, resources, the survivor, the wolves,
-// the day-night clock, gathering, crafting and the win/lose rules. Pure
-// simulation: it knows nothing about the canvas; the renderer paints it.
+// Emberfall Vale — world state and rules: generation, day and night, hunger,
+// wolves, gathering, crafting, winning and losing. No drawing and no DOM in
+// here, so the screenshot stager can run it headless.
 import {
-  CAMPFIRE, COUNT, CRAFT, DAYLIGHT_FRACTION, DAY_LENGTH, DAYS_TO_WIN,
-  PLAYER, STEP, TORCH_LIGHT_RADIUS, VITALS, WOLF, WORLD, YIELD,
-} from './config.js';
+  WORLD_W,
+  WORLD_H,
+  PLAYER_SPEED,
+  PLAYER_RADIUS,
+  GATHER_RANGE,
+  ATTACK_RANGE,
+  CLICK_SLOP,
+  DAY_LENGTH,
+  NIGHT_LENGTH,
+  TOTAL_DAYS,
+  HUNGER_DRAIN,
+  RAIN_HUNGER_MULT,
+  STARVE_DRAIN,
+  REGEN_RATE,
+  WOLF_BITE,
+  WOLF_BITE_COOLDOWN,
+  WOLF_HP,
+  WOLF_SPEED,
+  CAMPFIRE_RADIUS,
+  NODE_REGROW,
+  GATHER_YIELD_MIN,
+  GATHER_YIELD_MAX,
+  SCORE_GATHER,
+  SCORE_WOLF,
+  SCORE_DAY,
+  SCORE_CRAFT,
+  COSTS,
+  EAT_RAW,
+  EAT_MEAL,
+} from "./config.js";
+import { mulberry32, range, int, pick, chance } from "./random.js";
 
-export const EVENT_NONE = 0;
-export const EVENT_GATHER = 1;
-export const EVENT_CRAFT = 2;
-export const EVENT_HIT = 4;
-export const EVENT_WOLF_DOWN = 8;
-export const EVENT_EAT = 16;
-export const EVENT_OVER = 32;
-export const EVENT_WIN = 64;
-export const EVENT_DAY = 128;
-export const EVENT_NIGHT = 256;
+export const SCREEN_TITLE = "title";
+export const SCREEN_PLAY = "play";
+export const SCREEN_WIN = "win";
+export const SCREEN_OVER = "over";
 
-export const KIND_TREE = 'tree';
-export const KIND_ROCK = 'rock';
-export const KIND_BUSH = 'bush';
-export const KIND_FLOWER = 'flower';
-export const KIND_GRASS = 'grass';
+export const EVT_GATHER = "gather";
+export const EVT_CRAFT = "craft";
+export const EVT_EAT = "eat";
+export const EVT_ATTACK = "attack";
+export const EVT_HIT = "hit";
+export const EVT_WOLF_DRIVEN = "wolf-driven";
+export const EVT_HOWL = "howl";
+export const EVT_WIN = "win";
+export const EVT_LOSE = "lose";
+export const EVT_RAIN_START = "rain-start";
+export const EVT_RAIN_END = "rain-end";
+export const EVT_DAWN = "dawn";
+export const EVT_NIGHT = "night";
 
-const WOLF_NAMES = ['Ash', 'Briar', 'Cinder', 'Dusk', 'Ember', 'Frost', 'Hollow', 'Moss'];
+const RESOURCE_OF = { tree: "wood", rock: "stone", bush: "food" };
+const LABEL_OF = { wood: "Wood", stone: "Stone", food: "Food" };
+const CRAFT_NAME = { campfire: "Campfire", torch: "Torch", spear: "Spear", meal: "Cooked meal" };
+const CRAFT_KEY = { 1: "campfire", 2: "torch", 3: "spear", 4: "meal" };
 
-/** A resource node the survivor can gather from until its stock runs out. */
-function makeNode(kind, x, y, random) {
-  const stock = kind === KIND_TREE ? 3 : kind === KIND_ROCK ? 3 : 2;
-  return { kind, x, y, stock, maxStock: stock, sway: random.next() * Math.PI * 2 };
+function dist(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
-export function createWorld(random) {
-  const state = freshState(random);
-  const world = { state, random };
-
-  function freshState(random) {
-    const nodes = [];
-    const used = [];
-    function clearOf(x, y, gap) {
-      for (let i = 0; i < used.length; i += 1) {
-        const dx = used[i][0] - x;
-        const dy = used[i][1] - y;
-        if (dx * dx + dy * dy < gap * gap) return false;
-      }
-      return true;
-    }
-    function scatter(kind, count, gap) {
-      for (let placed = 0, tries = 0; placed < count && tries < count * 30; tries += 1) {
-        const x = random.range(90, WORLD.width - 90);
-        const y = random.range(90, WORLD.height - 90);
-        if (!clearOf(x, y, gap)) continue;
-        nodes.push(makeNode(kind, x, y, random));
-        used.push([x, y]);
-      }
-    }
-    scatter(KIND_TREE, COUNT.trees, 110);
-    scatter(KIND_ROCK, COUNT.rocks, 120);
-    scatter(KIND_BUSH, COUNT.bushes, 110);
-    scatter(KIND_FLOWER, COUNT.flowers, 40);
-    scatter(KIND_GRASS, COUNT.grass, 26);
-    // A small clearing at the centre: the survivor wakes here, and it is
-    // where the first campfire belongs.
-    const clearing = { x: WORLD.width / 2, y: WORLD.height / 2 };
-    return {
-      time: 0,
-      day: 1,
-      over: false,
-      won: false,
-      score: 0,
-      wolvesSlain: 0,
-      gathered: 0,
-      crafted: 0,
-      rain: 0,
-      rainTimer: random.range(18, 40),
-      player: {
-        x: clearing.x, y: clearing.y, facing: 1,
-        health: VITALS.healthMax, hunger: VITALS.hungerMax,
-        moving: false, gathering: null, gatherProgress: 0,
-        attacking: 0, attackCooldown: 0, hurtFlash: 0,
-      },
-      inventory: { wood: 0, stone: 0, food: 3 },
-      hasSpear: false,
-      hasTorch: false,
-      campfires: [],
-      wolves: [],
-      floaters: [],
-      nodes,
-      clearing,
-      message: '',
-      messageTimer: 0,
-    };
-  }
-
-  function daylight() {
-    // 0 at night; by day a smooth arc, 0 at dawn, 1 at noon, 0 at dusk.
-    const phase = (state.time % DAY_LENGTH) / DAY_LENGTH;
-    if (phase > DAYLIGHT_FRACTION) return 0;
-    return Math.sin((phase / DAYLIGHT_FRACTION) * Math.PI);
-  }
-
-  function isNight() {
-    return (state.time % DAY_LENGTH) / DAY_LENGTH > DAYLIGHT_FRACTION;
-  }
-
-  function addFloater(x, y, text, colour) {
-    state.floaters.push({ x, y, text, colour, life: 1.2 });
-  }
-
-  function say(text) {
-    state.message = text;
-    state.messageTimer = 3.5;
-  }
-
-  function nearestNode(kind, x, y, maxDistance) {
-    let best = null;
-    let bestDistance = maxDistance;
-    for (let i = 0; i < state.nodes.length; i += 1) {
-      const node = state.nodes[i];
-      if (node.kind !== kind || node.stock <= 0) continue;
-      const dx = node.x - x;
-      const dy = node.y - y;
-      const distance = Math.sqrt(dx * dx + dy * dy);
-      if (distance < bestDistance) {
-        bestDistance = distance;
-        best = node;
-      }
-    }
-    return best;
-  }
-
-  function nearestWolf(x, y, maxDistance) {
-    let best = null;
-    let bestDistance = maxDistance;
-    for (let i = 0; i < state.wolves.length; i += 1) {
-      const wolf = state.wolves[i];
-      const dx = wolf.x - x;
-      const dy = wolf.y - y;
-      const distance = Math.sqrt(dx * dx + dy * dy);
-      if (distance < bestDistance) {
-        bestDistance = distance;
-        best = wolf;
-      }
-    }
-    return best;
-  }
-
-  function nearestCampfire(x, y) {
-    let best = null;
-    let bestDistance = Infinity;
-    for (let i = 0; i < state.campfires.length; i += 1) {
-      const fire = state.campfires[i];
-      const dx = fire.x - x;
-      const dy = fire.y - y;
-      const distance = Math.sqrt(dx * dx + dy * dy);
-      if (distance < bestDistance) {
-        bestDistance = distance;
-        best = fire;
-      }
-    }
-    return best;
-  }
-
-  function spawnWolfPack() {
-    const count = Math.min(2 + state.day, 8);
-    const angle = random.next() * Math.PI * 2;
-    for (let i = 0; i < count; i += 1) {
-      const a = angle + (i / count) * Math.PI * 2;
-      const radius = random.range(620, 780);
-      const x = Math.max(60, Math.min(WORLD.width - 60, state.player.x + Math.cos(a) * radius));
-      const y = Math.max(60, Math.min(WORLD.height - 60, state.player.y + Math.sin(a) * radius));
-      state.wolves.push({
-        name: WOLF_NAMES[(state.day * 3 + i) % WOLF_NAMES.length],
-        x, y, health: WOLF.health, biteTimer: 0, howlTimer: random.range(0, 2),
-      });
-    }
-    say(`Night ${state.day} — ${count} wolves are hunting. Stay near the fire!`);
-  }
-
-  function finishGather(node) {
-    node.stock -= 1;
-    const kind = node.kind;
-    const gain = kind === KIND_TREE ? YIELD.wood : kind === KIND_ROCK ? YIELD.stone : YIELD.food;
-    const key = kind === KIND_TREE ? 'wood' : kind === KIND_ROCK ? 'stone' : 'food';
-    state.inventory[key] += gain;
-    state.gathered += gain;
-    addFloater(node.x, node.y - 34, `+${gain} ${key}`, '#ffe9a8');
-    if (node.stock <= 0) addFloater(node.x, node.y - 52, kind === KIND_BUSH ? 'picked clean' : 'used up', '#c9d6c5');
-    return EVENT_GATHER;
-  }
-
-  function tryGather(dt, gatherHeld) {
-    const player = state.player;
-    if (!gatherHeld) {
-      player.gathering = null;
-      player.gatherProgress = 0;
-      return EVENT_NONE;
-    }
-    const target = nearestNode(KIND_TREE, player.x, player.y, PLAYER.gatherRange)
-      || nearestNode(KIND_ROCK, player.x, player.y, PLAYER.gatherRange)
-      || nearestNode(KIND_BUSH, player.x, player.y, PLAYER.gatherRange);
-    if (!target) {
-      player.gathering = null;
-      player.gatherProgress = 0;
-      return EVENT_NONE;
-    }
-    player.gathering = target;
-    player.gatherProgress += dt / PLAYER.gatherSeconds;
-    if (player.gatherProgress >= 1) {
-      player.gatherProgress = 0;
-      return finishGather(target);
-    }
-    return EVENT_NONE;
-  }
-
-  function tryAttack() {
-    const player = state.player;
-    if (!state.hasSpear || player.attackCooldown > 0) return EVENT_NONE;
-    const wolf = nearestWolf(player.x, player.y, PLAYER.attackRange);
-    if (!wolf) return EVENT_NONE;
-    player.attacking = 0.22;
-    player.attackCooldown = PLAYER.attackSeconds;
-    wolf.health -= PLAYER.attackDamage;
-    addFloater(wolf.x, wolf.y - 26, `-${PLAYER.attackDamage}`, '#ffb3a0');
-    if (wolf.health <= 0) {
-      state.wolves.splice(state.wolves.indexOf(wolf), 1);
-      state.wolvesSlain += 1;
-      state.inventory.food += YIELD.meat;
-      addFloater(wolf.x, wolf.y - 44, `+${YIELD.meat} meat`, '#ffe9a8');
-      return EVENT_WOLF_DOWN;
-    }
-    return EVENT_HIT;
-  }
-
-  function eatFood() {
-    if (state.inventory.food <= 0) {
-      say('No food left — gather berries from the bushes.');
-      return EVENT_NONE;
-    }
-    state.inventory.food -= 1;
-    const player = state.player;
-    player.hunger = Math.min(VITALS.hungerMax, player.hunger + VITALS.eatFoodHunger);
-    player.health = Math.min(VITALS.healthMax, player.health + VITALS.eatFoodHealth);
-    addFloater(player.x, player.y - 30, '+food', '#a8e6a1');
-    return EVENT_EAT;
-  }
-
-  /** Craft by name: campfire, torch, spear or meal. Returns an event mask. */
-  function craft(name) {
-    const player = state.player;
-    if (name === 'campfire') {
-      if (state.inventory.wood < CRAFT.campfire.wood || state.inventory.stone < CRAFT.campfire.stone) {
-        say(`Campfire needs ${CRAFT.campfire.wood} wood and ${CRAFT.campfire.stone} stone.`);
-        return EVENT_NONE;
-      }
-      const fire = nearestCampfire(player.x, player.y);
-      if (fire && Math.hypot(fire.x - player.x, fire.y - player.y) < CAMPFIRE.buildRadius) {
-        say('Too close to another campfire.');
-        return EVENT_NONE;
-      }
-      state.inventory.wood -= CRAFT.campfire.wood;
-      state.inventory.stone -= CRAFT.campfire.stone;
-      state.campfires.push({ x: player.x + 44, y: player.y + 30, born: state.time });
-      state.crafted += 1;
-      addFloater(player.x, player.y - 30, 'Campfire built!', '#ffb347');
-      say('Campfire built — its light keeps the wolves away.');
-      return EVENT_CRAFT;
-    }
-    if (name === 'torch') {
-      if (state.hasTorch) {
-        say('You already carry a torch.');
-        return EVENT_NONE;
-      }
-      if (state.inventory.wood < CRAFT.torch.wood) {
-        say(`A torch needs ${CRAFT.torch.wood} wood.`);
-        return EVENT_NONE;
-      }
-      state.inventory.wood -= CRAFT.torch.wood;
-      state.hasTorch = true;
-      state.crafted += 1;
-      say('Torch lit — you carry your own light now.');
-      return EVENT_CRAFT;
-    }
-    if (name === 'spear') {
-      if (state.hasSpear) {
-        say('You already carry a spear.');
-        return EVENT_NONE;
-      }
-      if (state.inventory.wood < CRAFT.spear.wood || state.inventory.stone < CRAFT.spear.stone) {
-        say(`A spear needs ${CRAFT.spear.wood} wood and ${CRAFT.spear.stone} stone.`);
-        return EVENT_NONE;
-      }
-      state.inventory.wood -= CRAFT.spear.wood;
-      state.inventory.stone -= CRAFT.spear.stone;
-      state.hasSpear = true;
-      state.crafted += 1;
-      say('Spear crafted — click near a wolf to drive it off.');
-      return EVENT_CRAFT;
-    }
-    if (name === 'meal') {
-      const fire = nearestCampfire(player.x, player.y);
-      if (!fire || Math.hypot(fire.x - player.x, fire.y - player.y) > CAMPFIRE.lightRadius) {
-        say('Cook a meal at a campfire.');
-        return EVENT_NONE;
-      }
-      if (state.inventory.food < CRAFT.meal.food) {
-        say(`A cooked meal needs ${CRAFT.meal.food} food.`);
-        return EVENT_NONE;
-      }
-      state.inventory.food -= CRAFT.meal.food;
-      player.hunger = Math.min(VITALS.hungerMax, player.hunger + VITALS.cookedMealHunger);
-      player.health = Math.min(VITALS.healthMax, player.health + VITALS.cookedMealHealth);
-      addFloater(player.x, player.y - 30, 'Cooked meal +42', '#a8e6a1');
-      return EVENT_EAT;
-    }
-    return EVENT_NONE;
-  }
-
-  function stepWolves(dt) {
-    const player = state.player;
-    for (let i = state.wolves.length - 1; i >= 0; i -= 1) {
-      const wolf = state.wolves[i];
-      wolf.howlTimer -= dt;
-      wolf.biteTimer -= dt;
-      const dx = player.x - wolf.x;
-      const dy = player.y - wolf.y;
-      const distance = Math.hypot(dx, dy) || 1;
-      // Wolves circle the firelight instead of stepping into it.
-      const fire = nearestCampfire(wolf.x, wolf.y);
-      const fireDistance = fire ? Math.hypot(fire.x - wolf.x, fire.y - wolf.y) : Infinity;
-      let moveX = dx / distance;
-      let moveY = dy / distance;
-      if (fireDistance < WOLF.fireKeepOut) {
-        const fx = (wolf.x - fire.x) / (fireDistance || 1);
-        const fy = (wolf.y - fire.y) / (fireDistance || 1);
-        moveX = fx * 0.8 + moveX * 0.2;
-        moveY = fy * 0.8 + moveY * 0.2;
-      }
-      wolf.x += moveX * WOLF.speed * dt;
-      wolf.y += moveY * WOLF.speed * dt;
-      wolf.x = Math.max(30, Math.min(WORLD.width - 30, wolf.x));
-      wolf.y = Math.max(30, Math.min(WORLD.height - 30, wolf.y));
-      if (distance < WOLF.radius + PLAYER.radius + 6 && wolf.biteTimer <= 0) {
-        wolf.biteTimer = WOLF.biteCooldown;
-        player.health -= WOLF.biteDamage;
-        player.hurtFlash = 0.5;
-        addFloater(player.x, player.y - 30, `-${WOLF.biteDamage}`, '#ff6b5e');
-        if (player.health <= 0) {
-          player.health = 0;
-          state.over = true;
+export function createWorld(seed = 1) {
+  const rng = mulberry32(seed);
+  const cx = WORLD_W / 2;
+  const cy = WORLD_H / 2;
+  const nodes = [];
+  const kinds = [
+    ["tree", 46],
+    ["rock", 30],
+    ["bush", 26],
+  ];
+  for (const [kind, count] of kinds) {
+    let placed = 0;
+    let guard = 0;
+    while (placed < count && guard < 4000) {
+      guard += 1;
+      const x = range(rng, 70, WORLD_W - 70);
+      const y = range(rng, 70, WORLD_H - 70);
+      if (Math.hypot(x - cx, y - cy) < 150) continue;
+      let clear = true;
+      for (const n of nodes) {
+        if (Math.hypot(n.x - x, n.y - y) < 58) {
+          clear = false;
+          break;
         }
       }
+      if (!clear) continue;
+      const max = kind === "bush" ? int(rng, 2, 3) : int(rng, 3, 5);
+      nodes.push({ kind, x, y, amount: max, max, regrow: 0, wobble: rng() * Math.PI * 2 });
+      placed += 1;
     }
   }
-
-  function scoreNow() {
-    return state.day * 1000 + state.gathered * 10 + state.wolvesSlain * 50
-      + state.crafted * 40 + Math.round(state.player.health);
+  const flowers = [];
+  for (let i = 0; i < 70; i += 1) {
+    flowers.push({
+      x: range(rng, 40, WORLD_W - 40),
+      y: range(rng, 40, WORLD_H - 40),
+      color: pick(rng, ["#e86a92", "#f2d06b", "#ffffff", "#c084fc"]),
+      size: range(rng, 3, 5),
+    });
   }
+  return {
+    seed,
+    rng,
+    screen: SCREEN_TITLE,
+    paused: false,
+    time: 0,
+    day: 1,
+    phase: "day",
+    phaseT: 0,
+    raining: false,
+    rainT: range(rng, 20, 34),
+    player: { x: cx, y: cy, hp: 100, hunger: 100, face: 1, moving: false },
+    inv: { wood: 0, stone: 0, food: 0, meals: 0, spear: false, torch: false },
+    nodes,
+    flowers,
+    wolves: [],
+    fires: [],
+    score: 0,
+    gathered: 0,
+    wolvesDriven: 0,
+    built: 0,
+    crafted: 0,
+    floaters: [],
+    banner: null,
+    events: [],
+  };
+}
 
-  /** Advance the world one fixed step. `move` is {x, y} in -1..1, `acts` is a set of action flags. */
-  function step(dt, move, acts) {
-    if (state.over || state.won) return EVENT_NONE;
-    let events = EVENT_NONE;
-    const wasNight = isNight();
-    state.time += dt;
-    const nowNight = isNight();
-    if (!wasNight && nowNight) {
-      events |= EVENT_NIGHT;
-      spawnWolfPack();
+export function setBanner(world, text, seconds) {
+  world.banner = { text, t: seconds };
+}
+
+export function phaseProgress(world) {
+  const len = world.phase === "day" ? DAY_LENGTH : NIGHT_LENGTH;
+  return Math.min(1, world.phaseT / len);
+}
+
+export function nearestNode(world, x, y, maxDist) {
+  let best = null;
+  let bd = maxDist;
+  for (const n of world.nodes) {
+    if (n.amount <= 0) continue;
+    const d = Math.hypot(n.x - x, n.y - y);
+    if (d < bd) {
+      bd = d;
+      best = n;
     }
-    const dayNow = Math.floor(state.time / DAY_LENGTH) + 1;
-    if (dayNow !== state.day) {
-      state.day = dayNow;
-      state.wolves.length = 0;
-      events |= EVENT_DAY;
-      if (state.day > DAYS_TO_WIN) {
-        state.won = true;
-        state.score = scoreNow();
-        return events | EVENT_WIN;
-      }
-      say(`Day ${state.day} — the sun is up. Gather while it lasts.`);
+  }
+  return best;
+}
+
+export function nearestNodeOfKind(world, kind, x, y) {
+  let best = null;
+  let bd = Infinity;
+  for (const n of world.nodes) {
+    if (n.kind !== kind || n.amount <= 0) continue;
+    const d = Math.hypot(n.x - x, n.y - y);
+    if (d < bd) {
+      bd = d;
+      best = n;
     }
+  }
+  return best;
+}
 
-    // Weather: short rain showers that dim the light and quicken hunger.
-    state.rainTimer -= dt;
-    if (state.rainTimer <= 0) {
-      state.rain = state.rain > 0 ? 0 : random.range(6, 12);
-      state.rainTimer = state.rain > 0 ? state.rain : random.range(22, 45);
-      if (state.rain > 0) say('Rain rolls in — hunger bites faster in the wet.');
+export function nearestWolf(world, x, y, maxDist) {
+  let best = null;
+  let bd = maxDist;
+  for (const w of world.wolves) {
+    if (w.flee) continue;
+    const d = Math.hypot(w.x - x, w.y - y);
+    if (d < bd) {
+      bd = d;
+      best = w;
     }
+  }
+  return best;
+}
 
-    const player = state.player;
-    const speed = PLAYER.speed * (player.gathering ? 0.4 : 1);
-    player.x = Math.max(24, Math.min(WORLD.width - 24, player.x + move.x * speed * dt));
-    player.y = Math.max(24, Math.min(WORLD.height - 24, player.y + move.y * speed * dt));
-    player.moving = move.x !== 0 || move.y !== 0;
-    if (move.x !== 0) player.facing = move.x > 0 ? 1 : -1;
-    player.attackCooldown = Math.max(0, player.attackCooldown - dt);
-    player.attacking = Math.max(0, player.attacking - dt);
-    player.hurtFlash = Math.max(0, player.hurtFlash - dt);
+export function nearestFire(world, x, y, maxDist) {
+  let best = null;
+  let bd = maxDist;
+  for (const f of world.fires) {
+    const d = Math.hypot(f.x - x, f.y - y);
+    if (d < bd) {
+      bd = d;
+      best = f;
+    }
+  }
+  return best;
+}
 
-    // Hunger always falls; starving hurts. A fire and a full belly heal.
-    player.hunger -= VITALS.hungerDrainPerSecond * dt * (state.rain > 0 ? 1.4 : 1);
-    if (player.hunger <= 0) {
-      player.hunger = 0;
-      player.health -= VITALS.starveDamagePerSecond * dt;
-      if (player.health <= 0) {
-        player.health = 0;
-        state.over = true;
-      }
+export function gatherNode(world, node) {
+  const take = Math.min(node.amount, int(world.rng, GATHER_YIELD_MIN, GATHER_YIELD_MAX));
+  node.amount -= take;
+  if (node.amount <= 0) node.regrow = NODE_REGROW;
+  const res = RESOURCE_OF[node.kind];
+  world.inv[res] += take;
+  world.gathered += take;
+  world.score += take * SCORE_GATHER;
+  world.floaters.push({ x: node.x, y: node.y - 24, text: `+${take} ${LABEL_OF[res]}`, t: 1.2, color: "#ffffff" });
+  world.events.push(EVT_GATHER);
+  return take;
+}
+
+export function eatFood(world) {
+  const p = world.player;
+  if (world.inv.meals > 0 && p.hunger < 100) {
+    world.inv.meals -= 1;
+    p.hunger = Math.min(100, p.hunger + EAT_MEAL);
+    world.floaters.push({ x: p.x, y: p.y - 26, text: `+${EAT_MEAL} hunger`, t: 1.2, color: "#ffd166" });
+    world.events.push(EVT_EAT);
+    return true;
+  }
+  if (world.inv.food > 0 && p.hunger < 100) {
+    world.inv.food -= 1;
+    p.hunger = Math.min(100, p.hunger + EAT_RAW);
+    world.floaters.push({ x: p.x, y: p.y - 26, text: `+${EAT_RAW} hunger`, t: 1.2, color: "#ffd166" });
+    world.events.push(EVT_EAT);
+    return true;
+  }
+  return false;
+}
+
+export function canCraft(world, item) {
+  const inv = world.inv;
+  const cost = COSTS[item];
+  if (!cost) return { ok: false, reason: "Unknown recipe." };
+  if (item === "campfire") {
+    if (inv.wood < cost.wood || inv.stone < cost.stone) {
+      return { ok: false, reason: `Need ${cost.wood} wood and ${cost.stone} stone for a campfire.` };
+    }
+  } else if (item === "torch") {
+    if (inv.torch) return { ok: false, reason: "You already carry a torch." };
+    if (inv.wood < cost.wood) return { ok: false, reason: `Need ${cost.wood} wood for a torch.` };
+  } else if (item === "spear") {
+    if (inv.spear) return { ok: false, reason: "You already carry a spear." };
+    if (inv.wood < cost.wood || inv.stone < cost.stone) {
+      return { ok: false, reason: `Need ${cost.wood} wood and ${cost.stone} stone for a spear.` };
+    }
+  } else if (item === "meal") {
+    if (inv.food < cost.food) return { ok: false, reason: `Need ${cost.food} food to cook a meal.` };
+    if (!nearestFire(world, world.player.x, world.player.y, 130)) {
+      return { ok: false, reason: "Cook by a lit campfire." };
+    }
+  }
+  return { ok: true, reason: "" };
+}
+
+export function craft(world, item) {
+  const check = canCraft(world, item);
+  if (!check.ok) {
+    setBanner(world, check.reason, 2.5);
+    return false;
+  }
+  const inv = world.inv;
+  const cost = COSTS[item];
+  inv.wood -= cost.wood || 0;
+  inv.stone -= cost.stone || 0;
+  if (item === "campfire") {
+    world.fires.push({ x: world.player.x, y: world.player.y, lit: true });
+    world.built += 1;
+  } else if (item === "torch") {
+    inv.torch = true;
+  } else if (item === "spear") {
+    inv.spear = true;
+  } else if (item === "meal") {
+    inv.food -= cost.food;
+    inv.meals += 1;
+  }
+  world.crafted += 1;
+  world.score += SCORE_CRAFT[item];
+  world.events.push(EVT_CRAFT);
+  setBanner(world, `${CRAFT_NAME[item]} crafted!`, 2.5);
+  return true;
+}
+
+function spawnWolves(world) {
+  const count = 1 + Math.ceil(world.day / 2);
+  for (let i = 0; i < count; i += 1) {
+    const side = int(world.rng, 0, 3);
+    let x;
+    let y;
+    if (side === 0) {
+      x = range(world.rng, 60, WORLD_W - 60);
+      y = 60;
+    } else if (side === 1) {
+      x = range(world.rng, 60, WORLD_W - 60);
+      y = WORLD_H - 60;
+    } else if (side === 2) {
+      x = 60;
+      y = range(world.rng, 60, WORLD_H - 60);
     } else {
-      const fire = nearestCampfire(player.x, player.y);
-      const nearFire = fire && Math.hypot(fire.x - player.x, fire.y - player.y) < CAMPFIRE.lightRadius;
-      const regen = nearFire ? VITALS.regenNearFirePerSecond : VITALS.regenFedPerSecond;
-      if (player.hunger > 50) player.health = Math.min(VITALS.healthMax, player.health + regen * dt);
+      x = WORLD_W - 60;
+      y = range(world.rng, 60, WORLD_H - 60);
     }
+    world.wolves.push({
+      x,
+      y,
+      hp: WOLF_HP,
+      cool: 1,
+      strafe: chance(world.rng, 0.5) ? 1 : -1,
+      flee: false,
+      gone: false,
+    });
+  }
+}
 
-    if (acts.gather) events |= tryGather(dt, true);
-    else if (player.gathering) {
-      player.gathering = null;
-      player.gatherProgress = 0;
-    }
-    if (acts.attack) events |= tryAttack();
-    if (acts.eat) events |= eatFood();
-    if (acts.craft) events |= craft(acts.craft);
-    if (nowNight) stepWolves(dt);
+function attackWolf(world, wolf) {
+  const p = world.player;
+  wolf.hp -= 1;
+  const dx = wolf.x - p.x;
+  const dy = wolf.y - p.y;
+  const d = Math.hypot(dx, dy) || 1;
+  wolf.x += (dx / d) * 42;
+  wolf.y += (dy / d) * 42;
+  world.events.push(EVT_ATTACK);
+  world.floaters.push({ x: wolf.x, y: wolf.y - 20, text: "Hit!", t: 0.8, color: "#ffe066" });
+  if (wolf.hp <= 0) {
+    wolf.flee = true;
+    world.wolvesDriven += 1;
+    world.score += SCORE_WOLF;
+    world.events.push(EVT_WOLF_DRIVEN);
+    world.floaters.push({ x: wolf.x, y: wolf.y - 34, text: "Wolf driven off! +30", t: 1.4, color: "#ffe066" });
+  }
+}
 
-    for (let i = state.floaters.length - 1; i >= 0; i -= 1) {
-      const floater = state.floaters[i];
-      floater.life -= dt;
-      floater.y -= 22 * dt;
-      if (floater.life <= 0) state.floaters.splice(i, 1);
+function updateWolf(world, wolf, dt) {
+  const p = world.player;
+  wolf.cool -= dt;
+  const dx = p.x - wolf.x;
+  const dy = p.y - wolf.y;
+  const d = Math.hypot(dx, dy) || 1;
+  if (wolf.flee) {
+    wolf.x -= (dx / d) * WOLF_SPEED * dt;
+    wolf.y -= (dy / d) * WOLF_SPEED * dt;
+    if (wolf.x < -80 || wolf.x > WORLD_W + 80 || wolf.y < -80 || wolf.y > WORLD_H + 80) wolf.gone = true;
+    return;
+  }
+  // A lit campfire keeps wolves out: slide around its edge, never closer.
+  const fire = nearestFire(world, wolf.x, wolf.y, CAMPFIRE_RADIUS);
+  if (fire) {
+    const fdx = wolf.x - fire.x;
+    const fdy = wolf.y - fire.y;
+    const fd = Math.hypot(fdx, fdy) || 1;
+    const tx = fire.x + (fdx / fd) * (CAMPFIRE_RADIUS + 12);
+    const ty = fire.y + (fdy / fd) * (CAMPFIRE_RADIUS + 12);
+    wolf.x += (tx - wolf.x) * Math.min(1, dt * 1.2);
+    wolf.y += (ty - wolf.y) * Math.min(1, dt * 1.2);
+    wolf.x += (-fdy / fd) * wolf.strafe * 26 * dt;
+    wolf.y += (fdx / fd) * wolf.strafe * 26 * dt;
+    return;
+  }
+  if (d > 54) {
+    wolf.x += (dx / d) * WOLF_SPEED * dt;
+    wolf.y += (dy / d) * WOLF_SPEED * dt;
+  } else {
+    // Circle the player and bite when close.
+    wolf.x += (-dy / d) * wolf.strafe * 46 * dt;
+    wolf.y += (dx / d) * wolf.strafe * 46 * dt;
+    const nd = Math.hypot(p.x - wolf.x, p.y - wolf.y) || 1;
+    if (nd > 60) {
+      wolf.x += ((p.x - wolf.x) / nd) * 30 * dt;
+      wolf.y += ((p.y - wolf.y) / nd) * 30 * dt;
     }
-    if (state.messageTimer > 0) state.messageTimer -= dt;
-    state.score = scoreNow();
-    if (state.over) events |= EVENT_OVER;
-    return events;
+    if (d < 48 && wolf.cool <= 0) {
+      p.hp -= WOLF_BITE;
+      wolf.cool = WOLF_BITE_COOLDOWN;
+      world.floaters.push({ x: p.x, y: p.y - 26, text: `-${WOLF_BITE} HP`, t: 1.1, color: "#ff6b6b" });
+      world.events.push(EVT_HIT);
+    }
+  }
+}
+
+export function step(world, input, dt) {
+  // On the title screen the world idles: time passes for the backdrop only.
+  if (world.screen === SCREEN_TITLE) {
+    world.time += dt;
+    return;
+  }
+  if (world.screen !== SCREEN_PLAY || world.paused) return;
+  world.time += dt;
+  world.phaseT += dt;
+  const p = world.player;
+
+  // Day turns to night, night turns to dawn — and dawn of day 6 is the win.
+  if (world.phase === "day" && world.phaseT >= DAY_LENGTH) {
+    world.phase = "night";
+    world.phaseT = 0;
+    spawnWolves(world);
+    world.events.push(EVT_HOWL, EVT_NIGHT);
+    setBanner(world, `Night ${world.day} falls — wolves stir beyond the treeline.`, 4);
+  } else if (world.phase === "night" && world.phaseT >= NIGHT_LENGTH) {
+    world.day += 1;
+    world.phaseT = 0;
+    for (const wolf of world.wolves) wolf.flee = true;
+    world.score += SCORE_DAY;
+    if (world.day > TOTAL_DAYS) {
+      world.phase = "day";
+      world.screen = SCREEN_WIN;
+      world.events.push(EVT_WIN);
+      return;
+    }
+    world.phase = "day";
+    world.events.push(EVT_DAWN);
+    setBanner(world, `Dawn of Day ${world.day} — you survived the night.`, 4);
   }
 
-  function reset() {
-    const next = freshState(random);
-    for (const key of Object.keys(next)) state[key] = next[key];
+  // Weather comes and goes.
+  world.rainT -= dt;
+  if (world.rainT <= 0) {
+    if (world.raining) {
+      if (chance(world.rng, 0.7)) {
+        world.raining = false;
+        world.events.push(EVT_RAIN_END);
+        setBanner(world, "The rain passes.", 3);
+      }
+      world.rainT = range(world.rng, 16, 30);
+    } else {
+      if (chance(world.rng, 0.4)) {
+        world.raining = true;
+        world.events.push(EVT_RAIN_START);
+        setBanner(world, "Rain rolls in — hunger bites faster in the wet.", 4);
+      }
+      world.rainT = range(world.rng, 14, 30);
+    }
   }
 
-  world.step = step;
-  world.reset = reset;
-  world.craft = craft;
-  world.eatFood = eatFood;
-  world.daylight = daylight;
-  world.isNight = isNight;
-  world.nearestNode = nearestNode;
-  world.nearestWolf = nearestWolf;
-  world.nearestCampfire = nearestCampfire;
-  world.say = say;
-  return world;
+  // Hunger drains; at zero hunger, health drains instead.
+  const drain = HUNGER_DRAIN * (world.raining ? RAIN_HUNGER_MULT : 1) * dt;
+  p.hunger = Math.max(0, p.hunger - drain);
+  if (p.hunger <= 0) {
+    p.hp -= STARVE_DRAIN * dt;
+  } else if (p.hunger > 80) {
+    p.hp = Math.min(100, p.hp + REGEN_RATE * dt);
+  }
+  if (p.hp <= 0) {
+    p.hp = 0;
+    world.screen = SCREEN_OVER;
+    world.events.push(EVT_LOSE);
+    return;
+  }
+
+  // Movement.
+  let mx = 0;
+  let my = 0;
+  const keys = input.keys || new Set();
+  if (keys.has("a")) mx -= 1;
+  if (keys.has("d")) mx += 1;
+  if (keys.has("w")) my -= 1;
+  if (keys.has("s")) my += 1;
+  if (mx !== 0 || my !== 0) {
+    const len = Math.hypot(mx, my);
+    p.x += (mx / len) * PLAYER_SPEED * dt;
+    p.y += (my / len) * PLAYER_SPEED * dt;
+    if (mx !== 0) p.face = Math.sign(mx);
+    p.moving = true;
+  } else {
+    p.moving = false;
+  }
+  p.x = Math.max(24, Math.min(WORLD_W - 24, p.x));
+  p.y = Math.max(24, Math.min(WORLD_H - 24, p.y));
+  // Trees and rocks are solid; bushes are not.
+  for (const n of world.nodes) {
+    if (n.kind === "bush" || n.amount <= 0) continue;
+    const r = (n.kind === "tree" ? 20 : 22) + PLAYER_RADIUS;
+    const dx = p.x - n.x;
+    const dy = p.y - n.y;
+    const d = Math.hypot(dx, dy);
+    if (d > 0.01 && d < r) {
+      p.x = n.x + (dx / d) * r;
+      p.y = n.y + (dy / d) * r;
+    }
+  }
+
+  // Click: attack a nearby wolf with the spear, else gather the node.
+  if (input.clickEdge && input.click) {
+    const c = input.click;
+    const wolf = nearestWolf(world, c.x, c.y, CLICK_SLOP);
+    if (wolf && world.inv.spear && dist(p, wolf) <= ATTACK_RANGE) {
+      attackWolf(world, wolf);
+    } else {
+      const node = nearestNode(world, c.x, c.y, CLICK_SLOP);
+      if (node && dist(p, node) <= GATHER_RANGE && node.amount > 0) gatherNode(world, node);
+    }
+  }
+
+  // E: gather the node at your feet, else eat.
+  if (input.eatEdge) {
+    const node = nearestNode(world, p.x, p.y, GATHER_RANGE);
+    if (node && node.amount > 0) gatherNode(world, node);
+    else eatFood(world);
+  }
+
+  // Crafting keys 1-4.
+  if (input.craftEdge) {
+    const item = CRAFT_KEY[input.craftEdge];
+    if (item) craft(world, item);
+  }
+
+  // Wolves hunt, circle, bite — or flee at dawn.
+  for (const wolf of world.wolves) updateWolf(world, wolf, dt);
+  world.wolves = world.wolves.filter((wolf) => !wolf.gone);
+
+  // Stripped nodes regrow.
+  for (const n of world.nodes) {
+    if (n.amount <= 0) {
+      n.regrow -= dt;
+      if (n.regrow <= 0) n.amount = n.max;
+    }
+  }
+
+  // Floating feedback and the message banner fade out.
+  for (const f of world.floaters) {
+    f.t -= dt;
+    f.y -= 22 * dt;
+  }
+  world.floaters = world.floaters.filter((f) => f.t > 0);
+  if (world.banner) {
+    world.banner.t -= dt;
+    if (world.banner.t <= 0) world.banner = null;
+  }
 }

@@ -1,71 +1,66 @@
-// Keyboard and mouse: WASD/arrows to move, mouse click (or Space) to gather
-// and attack, E to eat, 1-4 to craft, P or Escape to pause, Enter to start.
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
+// Emberfall Vale — keyboard, mouse and touch input. The state is plain data:
+// which keys are held, and the latest click as an edge the loop consumes.
+import { VIEW_W, VIEW_H } from "./config.js";
 
-export function createInput(canvas) {
-  const keys = new Set();
-  const pressed = new Set();
-  let mouseDown = false;
-  let mouseX = 0;
-  let mouseY = 0;
-  let actions = 0;
+export function createInput() {
+  return {
+    keys: new Set(),
+    click: null,
+    clickEdge: false,
+    eatEdge: false,
+    craftEdge: null,
+    startEdge: false,
+    pauseEdge: false,
+  };
+}
 
-  function keyOf(event) {
-    return event.key.length === 1 ? event.key.toLowerCase() : event.key;
-  }
-
-  window.addEventListener('keydown', (event) => {
-    const key = keyOf(event);
-    if ([' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) event.preventDefault();
-    if (!event.repeat) pressed.add(key);
-    keys.add(key);
-    if (key === 'Enter' || key === ' ') actions |= ACTION_CONFIRM;
-    if (key === 'p' || key === 'Escape') actions |= ACTION_PAUSE;
-  });
-  window.addEventListener('keyup', (event) => keys.delete(keyOf(event)));
-  canvas.addEventListener('mousedown', (event) => {
-    mouseDown = true;
-    const rect = canvas.getBoundingClientRect();
-    mouseX = event.clientX - rect.left;
-    mouseY = event.clientY - rect.top;
-  });
-  window.addEventListener('mouseup', () => { mouseDown = false; });
-  canvas.addEventListener('mousemove', (event) => {
-    const rect = canvas.getBoundingClientRect();
-    mouseX = event.clientX - rect.left;
-    mouseY = event.clientY - rect.top;
-  });
-  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
-
-  function direction() {
-    let x = 0;
-    let y = 0;
-    if (keys.has('a') || keys.has('ArrowLeft')) x -= 1;
-    if (keys.has('d') || keys.has('ArrowRight')) x += 1;
-    if (keys.has('w') || keys.has('ArrowUp')) y -= 1;
-    if (keys.has('s') || keys.has('ArrowDown')) y += 1;
-    if (x !== 0 && y !== 0) {
-      const length = Math.hypot(x, y);
-      x /= length;
-      y /= length;
+export function attachInput(input, canvas, toWorld) {
+  const MOVE = {
+    KeyW: "w",
+    ArrowUp: "w",
+    KeyA: "a",
+    ArrowLeft: "a",
+    KeyS: "s",
+    ArrowDown: "s",
+    KeyD: "d",
+    ArrowRight: "d",
+  };
+  window.addEventListener("keydown", (e) => {
+    const m = MOVE[e.code];
+    if (m) {
+      input.keys.add(m);
+      e.preventDefault();
+      return;
     }
-    return { x, y };
+    if (e.code === "KeyE") input.eatEdge = true;
+    else if (e.code === "Digit1") input.craftEdge = "1";
+    else if (e.code === "Digit2") input.craftEdge = "2";
+    else if (e.code === "Digit3") input.craftEdge = "3";
+    else if (e.code === "Digit4") input.craftEdge = "4";
+    else if (e.code === "Space") {
+      input.startEdge = true;
+      e.preventDefault();
+    } else if (e.code === "KeyP") input.pauseEdge = true;
+  });
+  window.addEventListener("keyup", (e) => {
+    const m = MOVE[e.code];
+    if (m) input.keys.delete(m);
+  });
+  function point(e) {
+    const rect = canvas.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * VIEW_W;
+    const y = ((e.clientY - rect.top) / rect.height) * VIEW_H;
+    input.click = toWorld(x, y);
+    input.clickEdge = true;
   }
-
-  /** Actions since the last call, as one-shot flags; held keys stay readable. */
-  function takeActions() {
-    const taken = actions;
-    actions = 0;
-    const craft = pressed.has('1') ? 'campfire' : pressed.has('2') ? 'torch' : pressed.has('3') ? 'spear' : pressed.has('4') ? 'meal' : null;
-    const eat = pressed.has('e');
-    pressed.clear();
-    return { confirm: Boolean(taken & ACTION_CONFIRM), pause: Boolean(taken & ACTION_PAUSE), craft, eat };
-  }
-
-  function gatherHeld() {
-    return mouseDown || keys.has(' ');
-  }
-
-  return { direction, takeActions, gatherHeld, mouse: () => ({ x: mouseX, y: mouseY, down: mouseDown }) };
+  canvas.addEventListener("mousedown", point);
+  canvas.addEventListener(
+    "touchstart",
+    (e) => {
+      e.preventDefault();
+      const t = e.touches[0];
+      if (t) point(t);
+    },
+    { passive: false },
+  );
 }

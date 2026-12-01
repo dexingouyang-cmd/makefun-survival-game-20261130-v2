@@ -1,56 +1,62 @@
-// Emberfall Vale — tuning constants. One place holds every number the
-// designers argue about, so balance changes never touch the simulation.
-export const STEP = 1 / 60;
-export const WORLD = { width: 2600, height: 1900 };
-export const VIEW = { width: 1280, height: 720 };
+// Emberfall Vale — tuning constants. One clear job: every number the game
+// balances on lives here, so the world, the renderer and the screenshot
+// stager all agree with each other.
 
-// A full day lasts 75 seconds of play: 45 s of daylight, 30 s of night.
-export const DAY_LENGTH = 75;
-export const DAYLIGHT_FRACTION = 0.6;
-export const DAYS_TO_WIN = 5;
+// Logical canvas size; the page scales it to fit the window.
+export const VIEW_W = 960;
+export const VIEW_H = 600;
 
-export const PLAYER = {
-  radius: 16,
-  speed: 165,
-  gatherRange: 78,
-  gatherSeconds: 0.8,
-  attackRange: 86,
-  attackSeconds: 0.45,
-  attackDamage: 50,
+// World size, in the same units.
+export const WORLD_W = 2400;
+export const WORLD_H = 1800;
+
+export const PLAYER_SPEED = 175;
+export const PLAYER_RADIUS = 16;
+export const GATHER_RANGE = 95;
+export const ATTACK_RANGE = 115;
+export const CLICK_SLOP = 60;
+
+export const EAT_RAW = 25;
+export const EAT_MEAL = 55;
+
+// Crafting recipes: what each item costs.
+export const COSTS = {
+  campfire: { wood: 5, stone: 3, food: 0 },
+  torch: { wood: 2, stone: 0, food: 0 },
+  spear: { wood: 3, stone: 2, food: 0 },
+  meal: { wood: 0, stone: 0, food: 2 },
 };
 
-export const VITALS = {
-  healthMax: 100,
-  hungerMax: 100,
-  hungerDrainPerSecond: 0.55,
-  starveDamagePerSecond: 3,
-  regenNearFirePerSecond: 1.6,
-  regenFedPerSecond: 0.4,
-  eatFoodHunger: 26,
-  eatFoodHealth: 4,
-  cookedMealHunger: 42,
-  cookedMealHealth: 10,
-};
+// Five days, each with a daylight phase and a night phase (seconds).
+export const DAY_LENGTH = 45;
+export const NIGHT_LENGTH = 35;
+export const TOTAL_DAYS = 5;
 
-export const WOLF = {
-  radius: 15,
-  speed: 118,
-  health: 100,
-  biteDamage: 8,
-  biteCooldown: 1.0,
-  // Wolves will not step inside a campfire's glow; they circle its edge.
-  fireKeepOut: 190,
-};
+// Hunger and health, per second.
+export const HUNGER_DRAIN = 0.55;
+export const RAIN_HUNGER_MULT = 1.6;
+export const STARVE_DRAIN = 2.0;
+export const REGEN_RATE = 0.6;
 
-export const CRAFT = {
-  campfire: { wood: 5, stone: 3 },
-  torch: { wood: 2 },
-  spear: { wood: 3, stone: 2 },
-  meal: { food: 2 },
-};
+// Wolves.
+export const WOLF_BITE = 6;
+export const WOLF_BITE_COOLDOWN = 2.0;
+export const WOLF_HP = 3;
+export const WOLF_SPEED = 165;
 
-export const YIELD = { wood: 2, stone: 2, food: 2, meat: 2 };
-export const COUNT = { trees: 64, rocks: 34, bushes: 28, flowers: 90, grass: 260 };
-export const CAMPFIRE = { lightRadius: 210, buildRadius: 120 };
-export const TORCH_LIGHT_RADIUS = 150;
-export const BEST_KEY = 'emberfall-vale-best';
+// A lit campfire keeps wolves outside this radius; lights at night.
+export const CAMPFIRE_RADIUS = 185;
+export const CAMPFIRE_LIGHT = 230;
+export const TORCH_LIGHT = 150;
+export const PLAYER_LIGHT = 110;
+
+// Gathering.
+export const NODE_REGROW = 25;
+export const GATHER_YIELD_MIN = 1;
+export const GATHER_YIELD_MAX = 3;
+
+// Scoring.
+export const SCORE_GATHER = 2;
+export const SCORE_WOLF = 30;
+export const SCORE_DAY = 50;
+export const SCORE_CRAFT = { campfire: 25, torch: 15, spear: 20, meal: 10 };

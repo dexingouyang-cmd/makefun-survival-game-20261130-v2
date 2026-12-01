@@ -1,144 +1,116 @@
-// The screenshot scenes behind ?shot=start|play|night|end. Each one plays
-// the real rules forward from a fresh world for a fixed time, steered by a
-// simple autopilot, so the frame is what a real game looks like and the same
-// seed always gives the same frame.
-import { PLAYER, STEP } from './config.js';
-import { EVENT_OVER, EVENT_WIN } from './world.js';
-import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE, SCREEN_WIN } from './render.js';
+// Emberfall Vale — deterministic screenshot scenes for ?shot=start|play|night|end.
+// The same seed always gives the same frame: the world is reset, then driven
+// forward by a simple autopilot that eats when hungry, gathers what the next
+// craft needs by day, and hides by the fire (or fights, spear in hand) at night.
+import { createWorld, step, nearestNodeOfKind, nearestWolf, nearestFire, canCraft, SCREEN_TITLE, SCREEN_PLAY } from "./world.js";
+import { GATHER_RANGE, ATTACK_RANGE } from "./config.js";
 
-const START_SECONDS = 22;
-const PLAY_SECONDS = 32;
-const NIGHT_SECONDS = 50;
-const END_LIMIT_SECONDS = 400;
-const SAMPLE = STEP;
-
-/** Steer toward a point: a unit move vector, or still when already there. */
-function steerToward(state, x, y) {
-  const dx = x - state.player.x;
-  const dy = y - state.player.y;
-  const distance = Math.hypot(dx, dy);
-  if (distance < 12) return { x: 0, y: 0 };
-  return { x: dx / distance, y: dy / distance };
+function blankInput() {
+  return { keys: new Set(), click: null, clickEdge: false, eatEdge: false, craftEdge: null };
 }
 
-/**
- * The autopilot's brain, one step at a time: eat when hungry, fight the
- * wolves at night when armed, hide by the fire when not, and by day gather
- * what the next craft needs, then build the campfire and the spear.
- */
-function autopilot(world, state) {
-  const player = state.player;
-  const move = { x: 0, y: 0 };
-  const acts = { gather: false, attack: false, eat: false, craft: null };
-  const night = world.isNight();
+// What the autopilot gathers next: campfire first, then spear, then torch,
+// then food and a stock of wood and stone.
+function nextNeed(world) {
+  const inv = world.inv;
+  if (world.fires.length === 0) {
+    if (inv.wood < 5) return "tree";
+    if (inv.stone < 3) return "rock";
+  }
+  if (!inv.spear) {
+    if (inv.wood < 3) return "tree";
+    if (inv.stone < 2) return "rock";
+  }
+  if (!inv.torch && inv.wood < 2) return "tree";
+  if (inv.food < 8) return "bush";
+  if (inv.wood < 8) return "tree";
+  if (inv.stone < 6) return "rock";
+  return "bush";
+}
 
-  if (player.hunger < 42 && state.inventory.food > 0) acts.eat = true;
+function autopilotInput(world) {
+  const input = blankInput();
+  const p = world.player;
+  if (p.hunger < 60 && (world.inv.meals > 0 || world.inv.food > 0)) input.eatEdge = true;
 
-  if (night && state.wolves.length > 0) {
-    const wolf = world.nearestWolf(player.x, player.y, 420);
-    if (wolf) {
-      if (state.hasSpear) {
-        const toWolf = steerToward(state, wolf.x, wolf.y);
-        move.x = toWolf.x;
-        move.y = toWolf.y;
-        const distance = Math.hypot(wolf.x - player.x, wolf.y - player.y);
-        if (distance < PLAYER.attackRange) acts.attack = true;
-        return { move, acts };
+  // Craft the moment a recipe is affordable.
+  if (world.fires.length === 0 && canCraft(world, "campfire").ok) input.craftEdge = "1";
+  else if (!world.inv.spear && canCraft(world, "spear").ok) input.craftEdge = "3";
+  else if (!world.inv.torch && canCraft(world, "torch").ok) input.craftEdge = "2";
+  else if (world.inv.food >= 4 && nearestFire(world, p.x, p.y, 140) && canCraft(world, "meal").ok) {
+    input.craftEdge = "4";
+  }
+
+  let tx = null;
+  let ty = null;
+  if (world.phase === "night") {
+    const wolf = nearestWolf(world, p.x, p.y, 420);
+    const fire = nearestFire(world, p.x, p.y, 100000);
+    if (fire) {
+      // Huddle by the fire: wolves will not close in on a lit campfire.
+      tx = fire.x;
+      ty = fire.y;
+    } else if (world.inv.spear && wolf) {
+      tx = wolf.x;
+      ty = wolf.y;
+      if (Math.hypot(wolf.x - p.x, wolf.y - p.y) <= ATTACK_RANGE) {
+        input.click = { x: wolf.x, y: wolf.y };
+        input.clickEdge = true;
       }
-      const fire = world.nearestCampfire(player.x, player.y);
-      if (fire) {
-        const toFire = steerToward(state, fire.x, fire.y);
-        move.x = toFire.x;
-        move.y = toFire.y;
-        return { move, acts };
+    } else if (wolf) {
+      // No fire and no spear: run away from the wolf, toward open ground.
+      tx = p.x + (p.x - wolf.x);
+      ty = p.y + (p.y - wolf.y);
+    }
+  } else {
+    const kind = nextNeed(world);
+    const node = nearestNodeOfKind(world, kind, p.x, p.y);
+    if (node) {
+      const d = Math.hypot(node.x - p.x, node.y - p.y);
+      if (d <= GATHER_RANGE) {
+        input.click = { x: node.x, y: node.y };
+        input.clickEdge = true;
+      } else {
+        tx = node.x;
+        ty = node.y;
       }
-      const toClearing = steerToward(state, state.clearing.x, state.clearing.y);
-      move.x = toClearing.x;
-      move.y = toClearing.y;
-      return { move, acts };
     }
   }
-
-  // Daytime work list, in order: campfire, spear, then stock up.
-  if (state.campfires.length === 0) {
-    if (state.inventory.wood >= 5 && state.inventory.stone >= 3) {
-      acts.craft = 'campfire';
-      return { move, acts };
-    }
-    return gatherStep(world, state, state.inventory.wood < 5 ? 'tree' : 'rock');
+  if (tx !== null && ty !== null) {
+    const dx = tx - p.x;
+    const dy = ty - p.y;
+    if (dx > 8) input.keys.add("d");
+    else if (dx < -8) input.keys.add("a");
+    if (dy > 8) input.keys.add("s");
+    else if (dy < -8) input.keys.add("w");
   }
-  if (!state.hasSpear) {
-    if (state.inventory.wood >= 3 && state.inventory.stone >= 2) {
-      acts.craft = 'spear';
-      return { move, acts };
-    }
-    return gatherStep(world, state, state.inventory.wood < 3 ? 'tree' : 'rock');
-  }
-  if (!state.hasTorch && state.inventory.wood >= 2 && !night) {
-    acts.craft = 'torch';
-    return { move, acts };
-  }
-  if (state.inventory.food < 6) return gatherStep(world, state, 'bush');
-  if (state.inventory.wood < 10) return gatherStep(world, state, 'tree');
-  if (state.inventory.stone < 6) return gatherStep(world, state, 'rock');
-  // Stocked: wait by the fire for the night.
-  const fire = world.nearestCampfire(player.x, player.y);
-  if (fire) {
-    const toFire = steerToward(state, fire.x + 40, fire.y + 40);
-    move.x = toFire.x;
-    move.y = toFire.y;
-  }
-  return { move, acts };
+  return input;
 }
 
-/** Move to the nearest node of `kind` and gather when in range. */
-function gatherStep(world, state, kind) {
-  const move = { x: 0, y: 0 };
-  const acts = { gather: false, attack: false, eat: false, craft: null };
-  const node = world.nearestNode(kind, state.player.x, state.player.y, 100000);
-  if (!node) return { move, acts };
-  const distance = Math.hypot(node.x - state.player.x, node.y - state.player.y);
-  if (distance < PLAYER.gatherRange - 6) {
-    acts.gather = true;
-    return { move, acts };
+const DT = 1 / 30;
+
+function simulate(world, seconds, autopilot) {
+  const steps = Math.ceil(seconds / DT);
+  for (let i = 0; i < steps; i += 1) {
+    if (world.screen !== SCREEN_PLAY && world.screen !== SCREEN_TITLE) break;
+    step(world, autopilot ? autopilotInput(world) : blankInput(), DT);
   }
-  const toNode = steerToward(state, node.x, node.y);
-  move.x = toNode.x;
-  move.y = toNode.y;
-  return { move, acts };
 }
 
-/** Run the simulation forward for `seconds`, steered by the autopilot. */
-function simulate(world, seconds, pilot) {
-  let events = 0;
-  const steps = Math.floor(seconds / SAMPLE);
-  for (let index = 0; index < steps; index += 1) {
-    const decision = pilot ? pilot(world, world.state) : { move: { x: 0, y: 0 }, acts: { gather: false, attack: false, eat: false, craft: null } };
-    events = world.step(SAMPLE, decision.move, decision.acts);
-    if (events & (EVENT_OVER | EVENT_WIN)) break;
-  }
-  return events;
-}
-
-/**
- * Set `world` to the named scene (start, play, night or end; any other name
- * is start) and return the screen to draw over it and the best score to show.
- */
+// Resets the world in place, stages one named scene, and returns the screen
+// the scene ends on: title, play, win or over.
 export function stageShot(name, world) {
-  world.reset();
-  if (name !== 'play' && name !== 'night' && name !== 'end') {
-    simulate(world, START_SECONDS, null);
-    return { screen: SCREEN_TITLE, best: 0 };
+  const fresh = createWorld(world.seed || 1);
+  Object.assign(world, fresh);
+  if (name === "start") {
+    world.screen = SCREEN_TITLE;
+    simulate(world, 22, false);
+    return world.screen;
   }
-  if (name === 'play') {
-    simulate(world, PLAY_SECONDS, autopilot);
-    return { screen: SCREEN_PLAY, best: world.state.score };
-  }
-  if (name === 'night') {
-    simulate(world, NIGHT_SECONDS, autopilot);
-    return { screen: SCREEN_PLAY, best: world.state.score };
-  }
-  simulate(world, END_LIMIT_SECONDS, autopilot);
-  if (world.state.won) return { screen: SCREEN_WIN, best: world.state.score };
-  return { screen: world.state.over ? SCREEN_OVER : SCREEN_PLAY, best: world.state.score };
+  world.screen = SCREEN_PLAY;
+  if (name === "play") simulate(world, 32, true);
+  else if (name === "night") simulate(world, 50, true);
+  else if (name === "end") simulate(world, 402, true);
+  else simulate(world, 32, true);
+  return world.screen;
 }

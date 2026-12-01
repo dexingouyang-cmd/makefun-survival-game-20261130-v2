@@ -1,164 +1,110 @@
-// Boot and the one loop: input is read every frame, the world advances in
-// fixed 1/60 s steps (several in a slow frame, none in a fast one), and the
-// renderer paints what is there. The game moves between five screens:
-// title, play, paused, game over and victory.
-//
-// ?seed=N fixes the world. ?shot=start|play|night|end (with &seed=N) stages
-// that scene instead of running the loop, paints it twice and sets
-// window.__shotReady for a screenshot.
-import { BEST_KEY, STEP } from './config.js';
-import { createRandom } from './random.js';
-import { createWorld, EVENT_CRAFT, EVENT_EAT, EVENT_GATHER, EVENT_HIT, EVENT_OVER, EVENT_WIN, EVENT_WOLF_DOWN } from './world.js';
-import { createInput } from './input.js';
-import { createSound } from './sound.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE, SCREEN_WIN } from './render.js';
-import { stageShot } from './shots.js';
+// Emberfall Vale — the game loop. Reads ?shot= and ?seed=, creates the world,
+// stages one screenshot scene when asked, and otherwise runs the normal loop
+// with fixed-step updates, input, rendering and sound.
+import { VIEW_W, VIEW_H } from "./config.js";
+import { createWorld, step, SCREEN_TITLE, SCREEN_PLAY, SCREEN_WIN, SCREEN_OVER } from "./world.js";
+import { render, cameraFor } from "./render.js";
+import { createInput, attachInput } from "./input.js";
+import { sfx } from "./sound.js";
+import { stageShot } from "./shots.js";
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
-
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const statusEl = document.getElementById("status");
 const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
+const seed = Number.parseInt(params.get("seed") || "1", 10) || 1;
+const shot = params.get("shot");
 
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
-const sound = createSound();
+const world = createWorld(seed);
+const input = createInput();
+let camera = { x: 0, y: 0 };
 
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
+attachInput(input, canvas, (sx, sy) => ({ x: sx + camera.x, y: sy + camera.y }));
+
+function clearEdges() {
+  input.clickEdge = false;
+  input.click = null;
+  input.eatEdge = false;
+  input.craftEdge = null;
+  input.startEdge = false;
+  input.pauseEdge = false;
+}
+
+function playSounds() {
+  for (const e of world.events) {
+    if (e === "gather") sfx.gather();
+    else if (e === "craft") sfx.craft();
+    else if (e === "eat") sfx.eat();
+    else if (e === "attack") sfx.attack();
+    else if (e === "hit") sfx.hit();
+    else if (e === "howl") sfx.howl();
+    else if (e === "win") sfx.win();
+    else if (e === "lose") sfx.lose();
+  }
+  world.events.length = 0;
+}
+
+function updateStatus() {
+  if (!statusEl) return;
+  const p = world.player;
+  if (world.screen === SCREEN_TITLE) {
+    statusEl.textContent = "Emberfall Vale. Press Space to survive.";
+  } else if (world.screen === SCREEN_WIN) {
+    statusEl.textContent = `You survived! Score ${world.score}.`;
+  } else if (world.screen === SCREEN_OVER) {
+    statusEl.textContent = `Game over on day ${world.day}. Score ${world.score}.`;
+  } else {
+    statusEl.textContent =
+      `Day ${world.day} of 5, ${world.phase}. Health ${Math.round(p.hp)}, ` +
+      `hunger ${Math.round(p.hunger)}. Score ${world.score}.`;
   }
 }
 
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
-}
-
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best, {
-      daylight: world.daylight(),
-      night: world.isNight(),
-      rain: world.state.rain,
-    });
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
-
-function runGame() {
-  const input = createInput(canvas);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
+if (shot) {
+  // One staged frame for a screenshot, then stop: no loop, no input.
+  stageShot(shot, world);
+  camera = cameraFor(world);
+  render(ctx, world);
+  updateStatus();
+} else {
   let last = performance.now();
-
-  // Screen readers (and anyone watching the page's text) hear the screen changes and each hit.
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce('Playing. Survive five days and five nights.');
-  }
-
-  function endGame(won) {
-    screen = won ? SCREEN_WIN : SCREEN_OVER;
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-    if (won) sound.win();
-    else sound.lose();
-    announce(won ? `You survived. Score ${world.state.score}.` : `Game over on day ${world.state.day}. Score ${world.state.score}.`);
-  }
-
-  function handleEvents(events) {
-    if (events & EVENT_GATHER) sound.chop();
-    if (events & EVENT_CRAFT) sound.craft();
-    if (events & EVENT_EAT) sound.pickup();
-    if (events & EVENT_WOLF_DOWN) sound.wolfDown();
-    else if (events & EVENT_HIT) sound.hit();
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions.confirm && (screen === SCREEN_TITLE || screen === SCREEN_OVER || screen === SCREEN_WIN)) startGame();
-    else if (actions.pause && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    } else if ((actions.pause || actions.confirm) && screen === SCREEN_PAUSED) {
-      screen = SCREEN_PLAY;
-      announce('Playing.');
-    }
-    return actions;
-  }
-
-  function step(actions) {
-    if (screen === SCREEN_TITLE) {
-      world.step(STEP, { x: 0, y: 0 }, { gather: false, attack: false, eat: false, craft: null });
-      return;
-    }
-    const acts = {
-      gather: input.gatherHeld(),
-      attack: input.mouse().down,
-      eat: actions.eat,
-      craft: actions.craft,
-    };
-    const events = world.step(STEP, input.direction(), acts);
-    handleEvents(events);
-    if (events & EVENT_WIN) endGame(true);
-    else if (events & EVENT_OVER) endGame(false);
-  }
-
+  let acc = 0;
+  const STEP = 1 / 60;
   function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
+    const dt = Math.min(0.1, (now - last) / 1000);
     last = now;
-    const actions = handleActions();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step(actions);
-        accumulator -= STEP;
+    if (input.pauseEdge && world.screen === SCREEN_PLAY) world.paused = !world.paused;
+    if (input.startEdge || input.clickEdge) {
+      if (world.screen === SCREEN_TITLE) {
+        world.screen = SCREEN_PLAY;
+        input.clickEdge = false;
+        input.click = null;
+      } else if (world.screen === SCREEN_WIN || world.screen === SCREEN_OVER) {
+        const fresh = createWorld(seed);
+        Object.assign(world, fresh);
+        world.screen = SCREEN_PLAY;
+        input.clickEdge = false;
+        input.click = null;
       }
+    }
+    if (world.screen === SCREEN_PLAY && !world.paused) {
+      acc += dt;
+      let n = 0;
+      while (acc >= STEP && n < 5) {
+        step(world, input, STEP);
+        acc -= STEP;
+        n += 1;
+      }
+      if (n === 5) acc = 0;
+      playSounds();
     } else {
-      accumulator = 0;
+      world.events.length = 0;
     }
-    renderer.draw(world.state, screen, best, {
-      daylight: world.daylight(),
-      night: world.isNight(),
-      rain: world.state.rain,
-    });
+    clearEdges();
+    camera = cameraFor(world);
+    render(ctx, world);
+    updateStatus();
+    requestAnimationFrame(frame);
   }
-
-  // Leaving the tab pauses a running game rather than letting wolves hunt unseen.
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
-    }
-  });
-
-  announce('Emberfall Vale. Press Space or click to start.');
   requestAnimationFrame(frame);
 }
-
-if (shot) runShot(shot);
-else runGame();
